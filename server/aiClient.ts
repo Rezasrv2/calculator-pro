@@ -1,3 +1,4 @@
+
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 export type AiKeySource = 'GEMINI_API_KEY2' | 'GEMINI_API_KEY' | 'none';
@@ -18,11 +19,13 @@ export function resolveGeminiApiKey(
   env: Record<string, string | undefined> = process.env
 ): ResolvedGeminiKey {
   const key2 = (env.GEMINI_API_KEY2 || '').trim();
+
   if (key2 && !PLACEHOLDER_KEYS.has(key2)) {
     return { apiKey: key2, source: 'GEMINI_API_KEY2' };
   }
 
   const key1 = (env.GEMINI_API_KEY || '').trim();
+
   if (key1 && !PLACEHOLDER_KEYS.has(key1)) {
     return { apiKey: key1, source: 'GEMINI_API_KEY' };
   }
@@ -34,9 +37,11 @@ export function getAiClientWithMeta(
   env: Record<string, string | undefined> = process.env
 ): { ai: GoogleGenAI | null; source: AiKeySource } {
   const resolved = resolveGeminiApiKey(env);
+
   if (!resolved.apiKey) {
     return { ai: null, source: 'none' };
   }
+
   return {
     ai: new GoogleGenAI({
       apiKey: resolved.apiKey,
@@ -50,7 +55,7 @@ export function getAiClientWithMeta(
   };
 }
 
-// Per-client / IP sliding-window rate limiter for AI endpoints
+// Per-client / IP sliding-window rate limiter
 const aiRateBuckets = new Map<string, number[]>();
 
 export function checkAiRateLimit(
@@ -58,26 +63,47 @@ export function checkAiRateLimit(
   nowMs = Date.now(),
   maxRequests = 25,
   windowMs = 60_000
-): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
+): {
+  allowed: boolean;
+  remaining: number;
+  retryAfterSeconds: number;
+} {
   const safeId = (identifier || 'anonymous').slice(0, 80);
   const cutoff = nowMs - windowMs;
-  const recent = (aiRateBuckets.get(safeId) || []).filter((ts) => ts > cutoff);
+
+  const recent = (aiRateBuckets.get(safeId) || []).filter(
+    (ts) => ts > cutoff
+  );
 
   if (recent.length >= maxRequests) {
     const oldest = recent[0];
-    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - nowMs) / 1000));
+
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((oldest + windowMs - nowMs) / 1000)
+    );
+
     aiRateBuckets.set(safeId, recent);
-    return { allowed: false, remaining: 0, retryAfterSeconds };
+
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds,
+    };
   }
 
   recent.push(nowMs);
   aiRateBuckets.set(safeId, recent);
 
   if (aiRateBuckets.size > 5000) {
-    for (const [k, list] of aiRateBuckets.entries()) {
+    for (const [key, list] of aiRateBuckets.entries()) {
       const fresh = list.filter((ts) => ts > cutoff);
-      if (fresh.length === 0) aiRateBuckets.delete(k);
-      else aiRateBuckets.set(k, fresh);
+
+      if (fresh.length === 0) {
+        aiRateBuckets.delete(key);
+      } else {
+        aiRateBuckets.set(key, fresh);
+      }
     }
   }
 
@@ -107,7 +133,11 @@ export interface ClassifiedAiError {
 }
 
 export function classifyAiError(err: unknown): ClassifiedAiError {
-  const raw = err instanceof Error ? err.message : String(err || 'Unknown AI error');
+  const raw =
+    err instanceof Error
+      ? err.message
+      : String(err || 'Unknown AI error');
+
   const lower = raw.toLowerCase();
 
   if (
@@ -118,16 +148,19 @@ export function classifyAiError(err: unknown): ClassifiedAiError {
     return {
       status: 401,
       code: 'INVALID_KEY',
-      message: 'Gemini API key (GEMINI_API_KEY2) is invalid or rejected by Google AI.',
+      message: 'Gemini API key is invalid or rejected by Google AI.',
       retryable: false,
     };
   }
 
-  if (lower.includes('permission_denied') || lower.includes('403')) {
+  if (
+    lower.includes('permission_denied') ||
+    lower.includes('403')
+  ) {
     return {
       status: 403,
       code: 'PERMISSION_DENIED',
-      message: 'Permission denied for Gemini API. Check GEMINI_API_KEY2 permissions.',
+      message: 'Permission denied for Gemini API. Check API permissions.',
       retryable: false,
     };
   }
@@ -141,12 +174,15 @@ export function classifyAiError(err: unknown): ClassifiedAiError {
     return {
       status: 429,
       code: 'QUOTA_EXCEEDED',
-      message: 'Gemini API quota or request rate limit reached. Please retry shortly.',
-      retryable: true,
+      message: 'Gemini API quota or request rate limit reached. Check your Google AI Studio quota and try again later.',
+      retryable: false,
     };
   }
 
-  if (lower.includes('not_found') || lower.includes('404')) {
+  if (
+    lower.includes('not_found') ||
+    lower.includes('404')
+  ) {
     return {
       status: 404,
       code: 'MODEL_NOT_FOUND',
@@ -161,7 +197,8 @@ export function classifyAiError(err: unknown): ClassifiedAiError {
     lower.includes('aborted') ||
     lower.includes('econnreset') ||
     lower.includes('fetch failed') ||
-    lower.includes('enotfound')
+    lower.includes('enotfound') ||
+    lower.includes('eai_again')
   ) {
     return {
       status: 504,
@@ -175,7 +212,7 @@ export function classifyAiError(err: unknown): ClassifiedAiError {
     status: 502,
     code: 'UPSTREAM_ERROR',
     message: 'Gemini service returned an unexpected error. Please try again.',
-    retryable: true,
+    retryable: false,
   };
 }
 
@@ -184,7 +221,9 @@ export function isOriginAllowedForClientApi(
   env: Record<string, string | undefined> = process.env
 ): boolean {
   if (!origin) return false;
+
   const normalized = origin.trim().replace(/\/+$/, '');
+
   const staticAllowed = new Set<string>([
     'capacitor://localhost',
     'ionic://localhost',
@@ -192,26 +231,31 @@ export function isOriginAllowedForClientApi(
     'http://localhost',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
+    'https://appassets.androidplatform.net',
   ]);
 
   const appUrl = (env.APP_URL || '').trim().replace(/\/+$/, '');
+
   if (appUrl && appUrl !== 'MY_APP_URL') {
     staticAllowed.add(appUrl);
   }
 
   const extra = (env.CORS_ALLOWED_ORIGINS || '').trim();
+
   if (extra) {
     for (const part of extra.split(',')) {
       const cleaned = part.trim().replace(/\/+$/, '');
+
       if (cleaned && cleaned !== '*') {
         staticAllowed.add(cleaned);
       }
     }
   }
 
-  if (staticAllowed.has(normalized)) return true;
+  if (staticAllowed.has(normalized)) {
+    return true;
+  }
 
-  // Also allow localhost with any dev port (e.g., Capacitor live reload / Vite)
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
     return true;
   }
@@ -256,7 +300,9 @@ export async function solveMathWithGemini(
 ): Promise<Record<string, unknown>> {
   const mode = input.mode || 'explain';
   const depth = input.depth || 'detailed';
-  const targetLang = LANG_NAMES[String(input.language || 'fa')] || 'English';
+
+  const targetLang =
+    LANG_NAMES[String(input.language || 'fa')] || 'English';
 
   const systemInstruction =
     `You are a rigorous, helpful mathematics, physics, calculus, algebra, and engineering tutor inside Advanced Calculator Pro. ` +
@@ -288,14 +334,24 @@ export async function solveMathWithGemini(
   > = [];
 
   if (input.imageBase64) {
-    const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const allowedMimes = new Set([
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+    ]);
+
     const mime = allowedMimes.has(String(input.imageMimeType || ''))
       ? String(input.imageMimeType)
       : 'image/png';
+
     messageParts.push({
       inlineData: {
         mimeType: mime,
-        data: String(input.imageBase64).replace(/^data:[^;]+;base64,/, ''),
+        data: String(input.imageBase64).replace(
+          /^data:[^;]+;base64,/,
+          ''
+        ),
       },
     });
   }
@@ -306,8 +362,8 @@ export async function solveMathWithGemini(
       : 'Read the mathematical formula or equation in this image, transcribe it into mathjs syntax, and solve it step by step.',
   });
 
+  // Retry only transient network failures, never quota or authentication errors.
   const retryDelays = [450, 1100];
-  let lastError: unknown;
 
   for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
@@ -317,7 +373,10 @@ export async function solveMathWithGemini(
         config: {
           systemInstruction,
           thinkingConfig: {
-            thinkingLevel: depth === 'concise' ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+            thinkingLevel:
+              depth === 'concise'
+                ? ThinkingLevel.LOW
+                : ThinkingLevel.MEDIUM,
           },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -357,7 +416,13 @@ export async function solveMathWithGemini(
                 description: 'Concise final answer.',
               },
             },
-            required: ['problemType', 'extractedFormula', 'summary', 'steps', 'finalAnswer'],
+            required: [
+              'problemType',
+              'extractedFormula',
+              'summary',
+              'steps',
+              'finalAnswer',
+            ],
           },
         },
       });
@@ -367,16 +432,18 @@ export async function solveMathWithGemini(
       });
 
       const rawText = (response.text ?? '{}').trim();
+
       return JSON.parse(rawText) as Record<string, unknown>;
     } catch (err) {
-      lastError = err;
       const classified = classifyAiError(err);
+
       if (!classified.retryable || attempt === retryDelays.length) {
         throw err;
       }
+
       await delay(retryDelays[attempt]);
     }
   }
 
-  throw lastError;
+  throw new Error('Gemini request failed after retry attempts.');
 }
