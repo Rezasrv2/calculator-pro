@@ -72,12 +72,15 @@ jobs:
           VITE_API_BASE_URL: ${{ vars.BACKEND_PUBLIC_URL }}
         run: npm run build
 
-      - name: Install Capacitor
-        run: npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+      - name: Install Capacitor and Assets
+        run: npm install --no-save @capacitor/core @capacitor/cli @capacitor/android @capacitor/assets
 
       - name: Prepare Android
         run: |
           npx cap add android || true
+          mkdir -p assets
+          cp calculator-pro-icon.png assets/icon.png
+          npx capacitor-assets generate --android
           npx cap sync android
 
       - name: Verify Android Java configuration
