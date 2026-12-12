@@ -1,0 +1,25 @@
+{
+  "name": "ماشین حساب پیشرفته | Advanced Calculator Pro",
+  "short_name": "حساب‌گر",
+  "description": "نسل جدید ماشین‌حساب هوشمند، علمی، مهندسی و ریاضی با حل‌کننده گام‌به‌گام، نمودار دوبعدی و سه‌بعدی و ابزارهای تخصصی.",
+  "start_url": "/?fullscreen=1",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#050811",
+  "theme_color": "#050811",
+  "icons": [
+    {
+      "src": "/assets/aistudio/file_00000000977c82108eb7fa39a32d5511_7ba75041.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/aistudio/file_00000000977c82108eb7fa39a32d5511_7ba75041.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

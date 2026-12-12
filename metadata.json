@@ -1,0 +1,6 @@
+{
+  "name": "ماشین حساب پیشرفته | Advanced Calculator Pro",
+  "description": "نسل جدید ماشین‌حساب فوق‌هوشمند، علمی، مهندسی و ریاضی با نمایش زنده نتیجه، هوش مصنوعی گفتگومحور، حل‌کننده گام‌به‌گام، نمودار دوبعدی و سه‌بعدی، ۲۵ ابزار تخصصی، پشتیبانی آفلاین PWA و پنل مدیریت مرکزی مالک",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

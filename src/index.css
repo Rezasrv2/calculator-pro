@@ -1,0 +1,179 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --calc-accent: #2563eb;
+    --calc-accent-hover: #1d4ed8;
+    --calc-accent-soft: rgba(37, 99, 235, 0.14);
+  }
+
+  [data-accent="emerald"] {
+    --calc-accent: #059669;
+    --calc-accent-hover: #047857;
+    --calc-accent-soft: rgba(5, 150, 105, 0.14);
+  }
+
+  [data-accent="amber"] {
+    --calc-accent: #d97706;
+    --calc-accent-hover: #b45309;
+    --calc-accent-soft: rgba(217, 119, 6, 0.14);
+  }
+
+  [data-accent="violet"] {
+    --calc-accent: #7c3aed;
+    --calc-accent-hover: #6d28d9;
+    --calc-accent-soft: rgba(124, 58, 237, 0.14);
+  }
+
+  [data-accent="crimson"] {
+    --calc-accent: #e11d48;
+    --calc-accent-hover: #be123c;
+    --calc-accent-soft: rgba(225, 29, 72, 0.14);
+  }
+
+  body {
+    font-family: "Vazirmatn", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  }
+
+  .font-calc-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-calc-editorial {
+    font-family: "Vazirmatn", Georgia, serif;
+  }
+}
+
+/* Tactile 3D Sculpted Keycaps & Precision Instrument Surfaces */
+.instrument-panel {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 22px 48px -22px rgba(2, 6, 23, 0.72);
+}
+
+.keycap-num {
+  background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 3px 0 rgba(148, 163, 184, 0.48),
+    0 6px 14px -6px rgba(15, 23, 42, 0.18);
+  transition: transform 110ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 110ms ease, filter 120ms ease;
+}
+
+.dark .keycap-num {
+  background: linear-gradient(180deg, #16223e 0%, #0b1224 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 4px 0 #040814,
+    0 8px 20px -6px rgba(2, 6, 23, 0.88);
+}
+
+.keycap-fn {
+  background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 3px 0 rgba(148, 163, 184, 0.45);
+  transition: transform 110ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 110ms ease;
+}
+
+.dark .keycap-fn {
+  background: linear-gradient(180deg, #1a2847 0%, #0e162b 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(148, 163, 184, 0.18),
+    0 3px 0 #040814;
+}
+
+.keycap-op {
+  background: linear-gradient(180deg, var(--calc-accent) 0%, var(--calc-accent-hover) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 4px 0 rgba(15, 23, 42, 0.5),
+    0 12px 24px -8px var(--calc-accent);
+  transition: transform 110ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 110ms ease, filter 120ms ease;
+}
+
+.keycap-num:hover,
+.keycap-fn:hover,
+.keycap-op:hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+}
+
+.keycap-num:active,
+.keycap-fn:active,
+.keycap-op:active {
+  transform: translateY(2px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 1px 0 rgba(2, 6, 23, 0.55);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--calc-accent);
+  outline-offset: 2px;
+}
+
+@keyframes calcPulse {
+  0% {
+    opacity: 0.72;
+    transform: translateY(2px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-calc-result {
+  animation: calcPulse 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-calc-result {
+    animation: none;
+  }
+  .keycap-num,
+  .keycap-fn,
+  .keycap-op {
+    transition: none;
+  }
+}
+
+/* Smooth scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.3);
+  border-radius: 9999px;
+}
+
+.katex-display {
+  margin: 0.25rem 0 !important;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 6px);
+}
+
+.bottom-nav-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  height: calc(3.75rem + env(safe-area-inset-bottom, 0px));
+}
+
