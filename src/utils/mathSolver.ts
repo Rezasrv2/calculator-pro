@@ -1447,6 +1447,7 @@ export function computeMatrixOperation(
 
 // ---------- GRAPH ANALYSIS ----------
 
+
 export function analyzeGraphFunction(
   rawExpr: string,
   xMin: number,
@@ -1454,7 +1455,12 @@ export function analyzeGraphFunction(
 ): FunctionAnalysis {
   const f = compileFunctionForGraph(rawExpr);
 
-  if (!f || !Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) {
+  if (
+    !f ||
+    !Number.isFinite(xMin) ||
+    !Number.isFinite(xMax) ||
+    xMax <= xMin
+  ) {
     return {
       roots: [],
       extrema: [],
@@ -1467,14 +1473,247 @@ export function analyzeGraphFunction(
   }
 
   const roots = findRealRootsInRange(f, xMin, xMax, 1000);
-  const extrema: Array<{ x: number; y: number; type: 'min' | 'max' }> = [];
+
+  const extrema: Array<{
+    x: number;
+    y: number;
+    type: 'min' | 'max';
+  }> = [];
+
   const inflections: Array<{ x: number; y: number }> = [];
 
   const samples = 500;
   const h = (xMax - xMin) / samples;
+
   let minValue = Infinity;
   let maxValue = -Infinity;
   let validCount = 0;
+
+  const normalizedExpr = normalizeMathExpression(
+    rawExpr.replace(/^y\s*=\s*/i, '')
+  );
+
+  const coefficients = extractPolynomialCoefficients(
+    normalizedExpr,
+    'x'
+  );
+
+  // Direct and accurate vertex detection for quadratic functions.
+  if (
+    coefficients &&
+    coefficients.length === 3 &&
+    Math.abs(coefficients[2]) > 1e-12
+  ) {
+    const [c, b, a] = coefficients;
+    const vertexX = -b / (2 * a);
+
+    if (vertexX >= xMin && vertexX <= xMax) {
+      const vertexY = f(vertexX);
+
+      if (Number.isFinite(vertexY)) {
+        extrema.push({
+          x: cleanNum(vertexX, 8),
+          y: cleanNum(vertexY, 8),
+          type: a > 0 ? 'min' : 'max',
+        });
+
+        if (
+          Math.abs(vertexY) < 1e-7 &&
+          !roots.some((root) => Math.abs(root - vertexX) < 1e-5)
+        ) {
+          roots.push(cleanNum(vertexX, 8));
+          roots.sort((a, b) => a - b);
+        }
+      }
+    }
+  }
+
+  const df = (x: number): number => {
+    const delta = Math.max(1e-5, Math.abs(x) * 1e-6);
+    const left = f(x - delta);
+    const right = f(x + delta);
+
+    return Number.isFinite(left) && Number.isFinite(right)
+      ? (right - left) / (2 * delta)
+      : NaN;
+  };
+
+  const d2f = (x: number): number => {
+    const delta = 1e-3;
+    const left = f(x - delta);
+    const center = f(x);
+    const right = f(x + delta);
+
+    return Number.isFinite(left) &&
+      Number.isFinite(center) &&
+      Number.isFinite(right)
+      ? (right - 2 * center + left) / (delta * delta)
+      : NaN;
+  };
+
+  let previousX = xMin + h;
+  let previousDf = df(previousX);
+  let previousD2f = d2f(previousX);
+
+  for (let i = 1; i < samples; i++) {
+    const x = xMin + i * h;
+    const y = f(x);
+
+    if (Number.isFinite(y)) {
+      validCount++;
+      minValue = Math.min(minValue, y);
+      maxValue = Math.max(maxValue, y);
+    }
+
+    const currentDf = df(x);
+
+    if (
+      Number.isFinite(previousDf) &&
+      Number.isFinite(currentDf) &&
+      previousDf * currentDf < 0
+    ) {
+      let lo = previousX;
+      let hi = x;
+      let dLo = previousDf;
+
+      for (let iteration = 0; iteration < 60; iteration++) {
+        const mid = (lo + hi) / 2;
+        const dMid = df(mid);
+
+        if (!Number.isFinite(dMid)) break;
+
+        if (Math.abs(dMid) < 1e-10) {
+          lo = mid;
+          hi = mid;
+          break;
+        }
+
+        if (dLo * dMid <= 0) {
+          hi = mid;
+        } else {
+          lo = mid;
+          dLo = dMid;
+        }
+      }
+
+      const peakX = cleanNum((lo + hi) / 2, 8);
+      const peakY = cleanNum(f(peakX), 8);
+
+      if (
+        Number.isFinite(peakY) &&
+        !extrema.some((item) => Math.abs(item.x - peakX) < 0.05)
+      ) {
+        extrema.push({
+          x: peakX,
+          y: peakY,
+          type: previousDf < 0 && currentDf > 0 ? 'min' : 'max',
+        });
+
+        if (
+          Math.abs(peakY) < 1e-5 &&
+          !roots.some((root) => Math.abs(root - peakX) < 1e-3)
+        ) {
+          roots.push(peakX);
+          roots.sort((a, b) => a - b);
+        }
+      }
+    }
+
+    const currentD2f = d2f(x);
+
+    if (
+      Number.isFinite(previousD2f) &&
+      Number.isFinite(currentD2f) &&
+      previousD2f * currentD2f < 0
+    ) {
+      const inflectionX = cleanNum((previousX + x) / 2, 8);
+      const inflectionY = cleanNum(f(inflectionX), 8);
+
+      if (
+        Number.isFinite(inflectionY) &&
+        !inflections.some(
+          (point) => Math.abs(point.x - inflectionX) < 0.08
+        )
+      ) {
+        inflections.push({
+          x: inflectionX,
+          y: inflectionY,
+        });
+      }
+    }
+
+    previousX = x;
+    previousDf = currentDf;
+    previousD2f = currentD2f;
+  }
+
+  const yValue = f(0);
+  const yIntercept = Number.isFinite(yValue)
+    ? cleanNum(yValue, 5)
+    : null;
+
+  let symmetry: string | null = null;
+
+  if (
+    coefficients &&
+    coefficients.length === 3 &&
+    Math.abs(coefficients[2]) > 1e-9
+  ) {
+    const axis = cleanNum(
+      -coefficients[1] / (2 * coefficients[2]),
+      4
+    );
+
+    symmetry = `x = ${axis}`;
+  } else {
+    const points = [0.7, 1.4, 2.3];
+
+    const isEven = points.every((point) => {
+      const positive = f(point);
+      const negative = f(-point);
+
+      return (
+        Number.isFinite(positive) &&
+        Number.isFinite(negative) &&
+        Math.abs(positive - negative) < 1e-5
+      );
+    });
+
+    const isOdd = points.every((point) => {
+      const positive = f(point);
+      const negative = f(-point);
+
+      return (
+        Number.isFinite(positive) &&
+        Number.isFinite(negative) &&
+        Math.abs(positive + negative) < 1e-5
+      );
+    });
+
+    if (isEven) symmetry = 'x = 0 (Even)';
+    else if (isOdd) symmetry = 'Origin (Odd)';
+  }
+
+  extrema.sort((a, b) => a.x - b.x);
+  inflections.sort((a, b) => a.x - b.x);
+
+  return {
+    roots: roots.slice(0, 8),
+    extrema: extrema.slice(0, 6),
+    inflections: inflections.slice(0, 4),
+    yIntercept,
+    symmetry,
+    domainNote:
+      validCount >= samples * 0.98
+        ? 'ℝ (all sampled x)'
+        : 'Restricted (possible asymptotes/discontinuities)',
+    rangeEstimate:
+      Number.isFinite(minValue) && Number.isFinite(maxValue)
+        ? [cleanNum(minValue, 3), cleanNum(maxValue, 3)]
+        : null,
+  };
+}
+
 
   const df = (x: number) => {
     const left = f(x - 1e-5);
