@@ -10,19 +10,39 @@ permissions:
 jobs:
   extract:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract ZIP
+      - name: Check ZIP file
+        run: |
+          if [ ! -f calculator-pro-source-b211.zip ]; then
+            echo "ZIP file not found!"
+            exit 1
+          fi
+
+      - name: Extract project files
         run: |
           unzip -o calculator-pro-source-b211.zip -d .
           rm calculator-pro-source-b211.zip
 
-      - name: Commit extracted files
+      - name: Configure Git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet || git commit -m "Extract Calculator Pro source"
-          git push
+
+      - name: Commit extracted files
+        run: |
+          git add -A -- . ':!.github/workflows/build-and-apk.yml'
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract Calculator Pro source files"
+
+      - name: Push changes
+        run: |
+          git push origin HEAD:main
