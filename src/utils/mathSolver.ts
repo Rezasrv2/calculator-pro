@@ -1,14 +1,20 @@
+
 import { create, all } from 'mathjs';
 import {
   EquationSolveResult,
   FunctionAnalysis,
   SolveStep,
 } from '../types/calculator';
-import { compileFunctionForGraph, formatPrecisionNumber, normalizeMathExpression } from './mathEngine';
+import {
+  compileFunctionForGraph,
+  formatPrecisionNumber,
+  normalizeMathExpression,
+} from './mathEngine';
 
 const math = create(all, { number: 'number' });
 
 function cleanNum(n: number, precision = 8): number {
+  if (!Number.isFinite(n)) return n;
   const rounded = Number(n.toFixed(precision));
   return Math.abs(rounded) < 1e-12 ? 0 : rounded;
 }
@@ -18,42 +24,85 @@ function fmtNum(n: number, precision = 6): string {
 }
 
 /**
- * Extract polynomial coefficients [c0, c1, c2, c3, ...] for f(x) = lhs - rhs
- * by probing derivatives or exact polynomial expansion via mathjs simplify/rationalize.
+ * Detect polynomial coefficients:
+ * f(x) = c0 + c1*x + c2*x^2 + ...
+ *
+ * Numerical interpolation up to degree 6.
+ * Coefficients are verified against additional sample points.
  */
-function extractPolynomialCoefficients(exprStr: string, variable = 'x'): number[] | null {
+function extractPolynomialCoefficients(
+  exprStr: string,
+  variable = 'x'
+): number[] | null {
   try {
     const compiled = math.compile(exprStr);
-    // Test if rational/polynomial by checking finite differences up to degree 6
-    const f = (val: number) => {
-      const r = compiled.evaluate({ [variable]: val, ln: Math.log, log10: Math.log10 });
-      return typeof r === 'number' && Number.isFinite(r) ? r : NaN;
+
+    const f = (value: number): number => {
+      const result = compiled.evaluate({
+        [variable]: value,
+        ln: Math.log,
+        log10: Math.log10,
+      });
+
+      return typeof result === 'number' && Number.isFinite(result)
+        ? result
+        : NaN;
     };
 
-    // Sample points at 0, 1, -1, 2, -2, 3, -3
     const xs = [-3, -2, -1, 0, 1, 2, 3];
     const ys = xs.map(f);
-    if (ys.some((y) => Number.isNaN(y))) return null;
 
-    // Fit up to degree 4 using Lagrange/Vandermonde and verify at 2 extra non-integer points (0.5, 1.7)
-    for (let deg = 1; deg <= 4; deg++) {
-      const subX = xs.slice(3 - Math.floor(deg / 2), 3 - Math.floor(deg / 2) + deg + 1);
-      const subY = subX.map(f);
-      const coeffs = solveVandermonde(subX, subY);
-      if (!coeffs) continue;
+    if (ys.some((value) => !Number.isFinite(value))) return null;
 
-      const evalPoly = (t: number) =>
-        coeffs.reduce((acc, c, i) => acc + c * Math.pow(t, i), 0);
-      const testPts = [-2.3, -0.5, 0.5, 1.7, 4.1];
-      const maxErr = Math.max(...testPts.map((t) => Math.abs(evalPoly(t) - f(t))));
-      if (maxErr < 1e-7) {
-        const cleaned = coeffs.map((c) => (Math.abs(c) < 1e-10 ? 0 : cleanNum(c, 10)));
-        while (cleaned.length > 1 && cleaned[cleaned.length - 1] === 0) {
+    for (let degree = 0; degree <= 6; degree++) {
+      const start = Math.floor((xs.length - degree - 1) / 2);
+      const sampleX = xs.slice(start, start + degree + 1);
+      const sampleY = sampleX.map(f);
+
+      const coefficients = solveVandermonde(sampleX, sampleY);
+      if (!coefficients) continue;
+
+      const evaluatePolynomial = (x: number): number => {
+        let result = 0;
+        for (let i = coefficients.length - 1; i >= 0; i--) {
+          result = result * x + coefficients[i];
+        }
+        return result;
+      };
+
+      const testPoints = [-4.1, -2.3, -0.5, 0.5, 1.7, 4.1];
+      let maxError = 0;
+      let scale = 1;
+
+      for (const x of testPoints) {
+        const actual = f(x);
+        const predicted = evaluatePolynomial(x);
+
+        if (!Number.isFinite(actual) || !Number.isFinite(predicted)) {
+          maxError = Infinity;
+          break;
+        }
+
+        maxError = Math.max(maxError, Math.abs(predicted - actual));
+        scale = Math.max(scale, Math.abs(actual));
+      }
+
+      if (maxError <= 1e-8 * scale) {
+        const cleaned = coefficients.map((value) =>
+          Math.abs(value) < 1e-9 ? 0 : cleanNum(value, 10)
+        );
+
+        while (
+          cleaned.length > 1 &&
+          Math.abs(cleaned[cleaned.length - 1]) < 1e-9
+        ) {
           cleaned.pop();
         }
+
         return cleaned;
       }
     }
+
     return null;
   } catch {
     return null;
@@ -61,92 +110,140 @@ function extractPolynomialCoefficients(exprStr: string, variable = 'x'): number[
 }
 
 function solveVandermonde(xs: number[], ys: number[]): number[] | null {
+  if (xs.length !== ys.length || xs.length === 0) return null;
+
   const n = xs.length;
-  const A: number[][] = xs.map((x) =>
+  const A = xs.map((x) =>
     Array.from({ length: n }, (_, j) => Math.pow(x, j))
   );
+
   try {
     const sol = math.lusolve(A, ys) as number[][];
-    return sol.map((row) => row[0]);
+    const result = sol.map((row) => Number(row[0]));
+
+    if (result.some((value) => !Number.isFinite(value))) return null;
+    return result;
   } catch {
     return null;
   }
 }
 
 function solveLinearSystem(lines: string[]): EquationSolveResult {
-  // Parse equations like: 2x + y = 5; x - y = 1
+  const input = lines.join(' ; ');
+  const latexInput = lines.join(' \\\\ ');
+
   const vars = ['x', 'y', 'z'].filter((v) =>
     lines.some((line) => new RegExp(`\\b${v}\\b|(?<=\\d)${v}`).test(line))
   );
+
+  const failure = (
+    message: string,
+    details = message
+  ): EquationSolveResult => ({
+    success: false,
+    equationType: 'Linear System',
+    input,
+    latexInput,
+    solutions: [],
+    exactSolutions: [],
+    steps: [],
+    verification: { verified: false, details },
+    error: message,
+  });
+
   if (vars.length === 0 || vars.length !== lines.length) {
-    return {
-      success: false,
-      equationType: 'Linear System',
-      input: lines.join(' ; '),
-      latexInput: lines.join(' \\\\ '),
-      solutions: [],
-      exactSolutions: [],
-      steps: [],
-      verification: { verified: false, details: 'Number of equations must match variables (x, y, z).' },
-      error: 'Number of equations must match variables (e.g., 2 equations for x, y).',
-    };
+    return failure(
+      'Number of equations must match variables (e.g., 2 equations for x, y).',
+      'The current solver requires a square system using x, y, and z.'
+    );
   }
 
   const A: number[][] = [];
   const b: number[] = [];
-  for (const rawLine of lines) {
-    const parts = normalizeMathExpression(rawLine).split('=');
-    if (parts.length !== 2) {
-      return {
-        success: false,
-        equationType: 'Linear System',
-        input: lines.join(' ; '),
-        latexInput: lines.join(' \\\\ '),
-        solutions: [],
-        exactSolutions: [],
-        steps: [],
-        verification: { verified: false, details: 'Each line must contain =.' },
-        error: `Invalid equation: ${rawLine}`,
-      };
-    }
-    const diffExpr = `(${parts[0]}) - (${parts[1]})`;
-    const compiled = math.compile(diffExpr);
-    const zeroScope: Record<string, number> = {};
-    vars.forEach((v) => (zeroScope[v] = 0));
-    const c0 = Number(compiled.evaluate(zeroScope));
-    const row = vars.map((v) => {
-      const s = { ...zeroScope, [v]: 1 };
-      return Number(compiled.evaluate(s)) - c0;
-    });
-    A.push(row);
-    b.push(-c0);
-  }
 
   try {
+    for (const rawLine of lines) {
+      const parts = normalizeMathExpression(rawLine).split('=');
+
+      if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) {
+        return failure(`Invalid equation: ${rawLine}`, 'Each equation must contain exactly one equals sign.');
+      }
+
+      const diffExpr = `(${parts[0]}) - (${parts[1]})`;
+      const compiled = math.compile(diffExpr);
+      const zeroScope: Record<string, number> = {};
+
+      vars.forEach((v) => {
+        zeroScope[v] = 0;
+      });
+
+      const c0 = Number(compiled.evaluate(zeroScope));
+
+      if (!Number.isFinite(c0)) {
+        return failure(`Invalid equation: ${rawLine}`);
+      }
+
+      const row = vars.map((v) => {
+        const scope = { ...zeroScope, [v]: 1 };
+        return Number(compiled.evaluate(scope)) - c0;
+      });
+
+      if (row.some((value) => !Number.isFinite(value))) {
+        return failure(`Invalid equation: ${rawLine}`);
+      }
+
+      A.push(row);
+      b.push(-c0);
+    }
+
     const det = Number(math.det(A));
-    if (Math.abs(det) < 1e-10) {
+
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-10) {
+      const rankA = computeMatrixRank(A);
+      const augmentedRank = computeMatrixRank(
+        A.map((row, i) => [...row, b[i]])
+      );
+
+      const inconsistent = augmentedRank > rankA;
+
       return {
         success: false,
         equationType: 'Linear System',
-        input: lines.join(' ; '),
-        latexInput: lines.join(' \\\\ '),
+        input,
+        latexInput,
         solutions: [],
         exactSolutions: [],
         steps: [
           {
-            title: 'Compute Determinant',
-            expression: `\\det(A) = 0`,
-            explanation: 'System determinant is zero (no unique solution: dependent or inconsistent).',
+            title: 'Analyze the Coefficient Matrix',
+            expression: `rank(A) = ${rankA}, rank([A|B]) = ${augmentedRank}`,
+            explanation: inconsistent
+              ? 'The augmented matrix has a higher rank, so the system is inconsistent.'
+              : 'The coefficient and augmented matrices have equal rank but the system does not have a unique solution.',
           },
         ],
-        verification: { verified: false, details: 'Singular coefficient matrix.' },
-        error: 'System has no unique solution (determinant = 0).',
+        verification: {
+          verified: true,
+          details: inconsistent
+            ? 'The system is inconsistent.'
+            : 'The system has infinitely many solutions.',
+        },
+        error: inconsistent
+          ? 'System is inconsistent: no solution.'
+          : 'System has infinitely many solutions or is dependent.',
       };
     }
 
     const solMatrix = math.lusolve(A, b) as number[][];
-    const solValues = solMatrix.map((r) => cleanNum(r[0], 8));
-    const solutions = vars.map((v, idx) => `${v} = ${fmtNum(solValues[idx])}`);
+    const solValues = solMatrix.map((row) => cleanNum(Number(row[0]), 8));
+
+    if (solValues.some((value) => !Number.isFinite(value))) {
+      return failure('Could not calculate a finite solution.');
+    }
+
+    const solutions = vars.map(
+      (v, index) => `${v} = ${fmtNum(solValues[index])}`
+    );
 
     const steps: SolveStep[] = [
       {
@@ -157,52 +254,49 @@ function solveLinearSystem(lines: string[]): EquationSolveResult {
       {
         title: 'Check Determinant',
         expression: `\\det(A) = ${fmtNum(det)} \\neq 0`,
-        explanation: 'Non-zero determinant confirms a unique solution exists.',
+        explanation: 'A non-zero determinant confirms a unique solution exists.',
       },
       {
-        title: 'Solve via LU / Gaussian Elimination',
+        title: 'Solve the System',
         expression: solutions.join(',\\; '),
-        explanation: 'Applied forward elimination and back-substitution.',
+        explanation: 'Applied numerical LU decomposition.',
       },
     ];
 
-    // Verify residual
     let maxRes = 0;
+
     for (let i = 0; i < A.length; i++) {
-      const lhs = A[i].reduce((sum, coef, j) => sum + coef * solValues[j], 0);
+      const lhs = A[i].reduce(
+        (sum, coefficient, j) => sum + coefficient * solValues[j],
+        0
+      );
       maxRes = Math.max(maxRes, Math.abs(lhs - b[i]));
     }
 
     return {
       success: true,
       equationType: `${vars.length}×${vars.length} Linear System`,
-      input: lines.join(' ; '),
+      input,
       latexInput: `\\begin{cases} ${lines.join(' \\\\ ')} \\end{cases}`,
       solutions,
       exactSolutions: solutions,
       steps,
       verification: {
         verified: maxRes < 1e-6,
-        details: `Max residual error = ${maxRes.toExponential(2)}`,
+        details: `Maximum residual error = ${maxRes.toExponential(2)}`,
       },
     };
   } catch (err) {
-    return {
-      success: false,
-      equationType: 'Linear System',
-      input: lines.join(' ; '),
-      latexInput: lines.join(' \\\\ '),
-      solutions: [],
-      exactSolutions: [],
-      steps: [],
-      verification: { verified: false, details: 'Solver error' },
-      error: err instanceof Error ? err.message : 'Unable to solve system',
-    };
+    return failure(
+      err instanceof Error ? err.message : 'Unable to solve system.',
+      'An error occurred while processing the system.'
+    );
   }
 }
 
 export function solveEquation(rawInput: string): EquationSolveResult {
   const trimmed = rawInput.trim();
+
   if (!trimmed) {
     return {
       success: false,
@@ -217,29 +311,56 @@ export function solveEquation(rawInput: string): EquationSolveResult {
     };
   }
 
-  // Check multi-equation system separated by ; or newline
   const systemLines = trimmed
     .split(/[;\n]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+
   if (systemLines.length > 1) {
     return solveLinearSystem(systemLines);
   }
 
-  // Check inequality
   const ineqMatch = trimmed.match(/^(.*?)(<=|>=|<|>)(.*)$/);
+
   if (ineqMatch) {
     const [, rawLhs, op, rawRhs] = ineqMatch;
     const diffExpr = `(${normalizeMathExpression(rawLhs)}) - (${normalizeMathExpression(rawRhs)})`;
     const coeffs = extractPolynomialCoefficients(diffExpr, 'x');
+
+    if (coeffs && coeffs.length === 1) {
+      const b = coeffs[0];
+      const holds =
+        (op === '<' && b < 0) ||
+        (op === '<=' && b <= 0) ||
+        (op === '>' && b > 0) ||
+        (op === '>=' && b >= 0);
+
+      return {
+        success: true,
+        equationType: 'Constant Inequality',
+        input: trimmed,
+        latexInput: trimmed,
+        solutions: [holds ? 'All real numbers (ℝ)' : 'No solution (∅)'],
+        exactSolutions: [holds ? 'ℝ' : '∅'],
+        steps: [{
+          title: 'Evaluate Constant Inequality',
+          expression: `${fmtNum(b)} ${op} 0`,
+          explanation: holds ? 'The statement is always true.' : 'The statement is always false.',
+        }],
+        verification: { verified: true, details: 'Constant inequality evaluated.' },
+      };
+    }
+
     if (coeffs && coeffs.length === 2) {
-      const [b, a] = coeffs; // a*x + b <op> 0
+      const [b, a] = coeffs;
+
       if (Math.abs(a) < 1e-12) {
         const holds =
           (op === '<' && b < 0) ||
           (op === '<=' && b <= 0) ||
           (op === '>' && b > 0) ||
           (op === '>=' && b >= 0);
+
         return {
           success: true,
           equationType: 'Constant Inequality',
@@ -247,221 +368,274 @@ export function solveEquation(rawInput: string): EquationSolveResult {
           latexInput: trimmed,
           solutions: [holds ? 'All real numbers (ℝ)' : 'No solution (∅)'],
           exactSolutions: [holds ? 'ℝ' : '∅'],
-          steps: [
-            {
-              title: 'Simplify',
-              expression: `${fmtNum(b)} ${op} 0`,
-              explanation: holds ? 'Statement is always true.' : 'Statement is always false.',
-            },
-          ],
-          verification: { verified: true, details: 'Exact algebraic check' },
+          steps: [{
+            title: 'Simplify',
+            expression: `${fmtNum(b)} ${op} 0`,
+            explanation: holds ? 'Statement is always true.' : 'Statement is always false.',
+          }],
+          verification: { verified: true, details: 'Constant inequality evaluated.' },
         };
       }
+
       const flip = a < 0;
       const flippedOp = flip
-        ? op === '<'
-          ? '>'
-          : op === '<='
-            ? '>='
-            : op === '>'
-              ? '<'
-              : '<='
+        ? op === '<' ? '>' : op === '<=' ? '>=' : op === '>' ? '<' : '<='
         : op;
+
       const bound = cleanNum(-b / a, 8);
-      const sol = `x ${flippedOp} ${fmtNum(bound)}`;
+      const solution = `x ${flippedOp} ${fmtNum(bound)}`;
+
       return {
         success: true,
         equationType: 'Linear Inequality',
         input: trimmed,
         latexInput: trimmed.replace('<=', '\\le').replace('>=', '\\ge'),
-        solutions: [sol],
-        exactSolutions: [sol],
+        solutions: [solution],
+        exactSolutions: [solution],
         steps: [
           {
             title: 'Standard Form',
-            expression: `${fmtNum(a)}x + ${fmtNum(b)} ${op.replace('<=', '\\le').replace('>=', '\\ge')} 0`,
+            expression: `${fmtNum(a)}x + ${fmtNum(b)} ${op} 0`,
             explanation: 'Moved all terms to the left-hand side.',
           },
           {
-            title: flip ? 'Divide by Negative Coefficient (Flip Sign)' : 'Isolate x',
-            expression: `x ${flippedOp.replace('<=', '\\le').replace('>=', '\\ge')} ${fmtNum(bound)}`,
+            title: flip ? 'Divide by Negative Coefficient' : 'Isolate x',
+            expression: solution,
             explanation: flip
-              ? `Divided both sides by ${fmtNum(a)} < 0, reversing the inequality direction.`
-              : `Subtracted ${fmtNum(b)} and divided by ${fmtNum(a)}.`,
+              ? 'Dividing by a negative number reverses the inequality sign.'
+              : 'Solved the inequality for x.',
           },
         ],
         verification: {
           verified: true,
-          details: `Boundary verified at x = ${fmtNum(bound)}`,
+          details: `Boundary at x = ${fmtNum(bound)}.`,
         },
       };
     }
   }
 
-  // Standard equation: lhs = rhs (or assume = 0 if no =)
   const eqParts = normalizeMathExpression(trimmed).split('=');
+
+  if (eqParts.length > 2) {
+    return {
+      success: false,
+      equationType: 'Equation',
+      input: trimmed,
+      latexInput: trimmed,
+      solutions: [],
+      exactSolutions: [],
+      steps: [],
+      verification: { verified: false, details: 'Invalid equation syntax.' },
+      error: 'An equation must contain no more than one equals sign.',
+    };
+  }
+
   const lhs = eqParts[0] || '0';
   const rhs = eqParts[1] !== undefined ? eqParts[1] : '0';
   const diffExpr = `(${lhs}) - (${rhs})`;
 
   let latexInput = trimmed;
+
   try {
-    const lTex = math.parse(lhs).toTex();
-    const rTex = math.parse(rhs).toTex();
-    latexInput = `${lTex} = ${rTex}`;
+    latexInput = `${math.parse(lhs).toTex()} = ${math.parse(rhs).toTex()}`;
   } catch {
-    latexInput = trimmed;
+    // Keep original input if LaTeX conversion fails.
   }
 
-  // 1) Try Polynomial extraction
   const coeffs = extractPolynomialCoefficients(diffExpr, 'x');
-  if (coeffs && coeffs.length === 2) {
-    // Linear: c1*x + c0 = 0
-    const [c0, c1] = coeffs;
-    const root = cleanNum(-c0 / c1, 10);
-    const steps: SolveStep[] = [
-      {
-        title: 'Arrange in Standard Linear Form',
-        expression: `${fmtNum(c1)}x ${c0 >= 0 ? '+' : '-'} ${fmtNum(Math.abs(c0))} = 0`,
-        explanation: 'Combined like terms on one side.',
-      },
-      {
-        title: 'Isolate the Variable',
-        expression: `${fmtNum(c1)}x = ${fmtNum(-c0)}`,
-        explanation: 'Moved constant term to the right-hand side.',
-      },
-      {
-        title: 'Divide by Coefficient',
-        expression: `x = \\frac{${fmtNum(-c0)}}{${fmtNum(c1)}} = ${fmtNum(root)}`,
-        explanation: `Divided both sides by ${fmtNum(c1)}.`,
-      },
-    ];
+
+  if (coeffs && coeffs.length === 1) {
+    const c0 = coeffs[0];
+
+    if (Math.abs(c0) < 1e-10) {
+      return {
+        success: true,
+        equationType: 'Identity',
+        input: trimmed,
+        latexInput,
+        solutions: ['All real numbers (ℝ)'],
+        exactSolutions: ['ℝ'],
+        steps: [{
+          title: 'Simplify',
+          expression: '0 = 0',
+          explanation: 'Both sides are equal for every real value of x.',
+        }],
+        verification: { verified: true, details: 'Identity verified.' },
+      };
+    }
+
     return {
-      success: true,
-      equationType: 'Linear Equation (Degree 1)',
+      success: false,
+      equationType: 'Constant Equation',
       input: trimmed,
       latexInput,
-      solutions: [`x = ${fmtNum(root)}`],
-      exactSolutions: [`x = ${fmtNum(root)}`],
-      steps,
-      verification: verifyNumericRoots(diffExpr, [root]),
+      solutions: [],
+      exactSolutions: [],
+      steps: [{
+        title: 'Simplify',
+        expression: `${fmtNum(c0)} = 0`,
+        explanation: 'A non-zero constant cannot equal zero.',
+      }],
+      verification: { verified: true, details: 'No solution.' },
+      error: 'No solution: the equation is a non-zero constant.',
     };
   }
 
+  if (coeffs && coeffs.length === 2) {
+    const [c0, c1] = coeffs;
+
+    if (Math.abs(c1) > 1e-12) {
+      const root = cleanNum(-c0 / c1, 10);
+      const steps: SolveStep[] = [
+        {
+          title: 'Arrange in Standard Linear Form',
+          expression: `${fmtNum(c1)}x ${c0 >= 0 ? '+' : '-'} ${fmtNum(Math.abs(c0))} = 0`,
+          explanation: 'Combined like terms on one side.',
+        },
+        {
+          title: 'Isolate the Variable',
+          expression: `${fmtNum(c1)}x = ${fmtNum(-c0)}`,
+          explanation: 'Moved the constant term to the right-hand side.',
+        },
+        {
+          title: 'Divide by Coefficient',
+          expression: `x = \\frac{${fmtNum(-c0)}}{${fmtNum(c1)}} = ${fmtNum(root)}`,
+          explanation: `Divided both sides by ${fmtNum(c1)}.`,
+        },
+      ];
+
+      return {
+        success: true,
+        equationType: 'Linear Equation (Degree 1)',
+        input: trimmed,
+        latexInput,
+        solutions: [`x = ${fmtNum(root)}`],
+        exactSolutions: [`x = ${fmtNum(root)}`],
+        steps,
+        verification: verifyNumericRoots(diffExpr, [root]),
+      };
+    }
+  }
+
   if (coeffs && coeffs.length === 3) {
-    // Quadratic: a*x^2 + b*x + c = 0
     const [c, b, a] = coeffs;
-    const disc = cleanNum(b * b - 4 * a * c, 10);
-    const steps: SolveStep[] = [
-      {
+
+    if (Math.abs(a) > 1e-12) {
+      const disc = cleanNum(b * b - 4 * a * c, 10);
+      const steps: SolveStep[] = [{
         title: 'Standard Quadratic Form',
         expression: `${fmtNum(a)}x^2 ${b >= 0 ? '+' : '-'} ${fmtNum(Math.abs(b))}x ${c >= 0 ? '+' : '-'} ${fmtNum(Math.abs(c))} = 0`,
-        explanation: `Identified coefficients a = ${fmtNum(a)}, b = ${fmtNum(b)}, c = ${fmtNum(c)}.`,
-      },
-    ];
+        explanation: `Identified a = ${fmtNum(a)}, b = ${fmtNum(b)}, c = ${fmtNum(c)}.`,
+      }];
 
-    if (disc > 1e-12) {
-      const sqrtD = Math.sqrt(disc);
-      const r1 = cleanNum((-b + sqrtD) / (2 * a), 10);
-      const r2 = cleanNum((-b - sqrtD) / (2 * a), 10);
-      const sorted = [r1, r2].sort((u, v) => u - v);
+      if (disc > 1e-12) {
+        const sqrtD = Math.sqrt(disc);
+        const r1 = cleanNum((-b + sqrtD) / (2 * a), 10);
+        const r2 = cleanNum((-b - sqrtD) / (2 * a), 10);
+        const sorted = [r1, r2].sort((u, v) => u - v);
 
-      // Check clean integer/rational factoring
-      const isIntRoots =
-        Math.abs(a - 1) < 1e-9 &&
-        Math.abs(sorted[0] - Math.round(sorted[0])) < 1e-9 &&
-        Math.abs(sorted[1] - Math.round(sorted[1])) < 1e-9;
+        const isIntRoots =
+          Math.abs(a - 1) < 1e-9 &&
+          sorted.every((r) => Math.abs(r - Math.round(r)) < 1e-9);
 
-      if (isIntRoots) {
-        const f1 = Math.round(sorted[0]);
-        const f2 = Math.round(sorted[1]);
-        const term1 = f1 >= 0 ? `(x - ${f1})` : `(x + ${Math.abs(f1)})`;
-        const term2 = f2 >= 0 ? `(x - ${f2})` : `(x + ${Math.abs(f2)})`;
-        steps.push(
-          {
-            title: 'Factor the Quadratic',
-            expression: `${term1}${term2} = 0`,
-            explanation: `Found two numbers summing to ${fmtNum(-b)} and multiplying to ${fmtNum(c)}.`,
-          },
-          {
-            title: 'Set Each Factor to Zero',
-            expression: `${term1.slice(1, -1)} = 0 \\;\\text{or}\\; ${term2.slice(1, -1)} = 0`,
-            explanation: 'Applied the Zero Product Property.',
-          },
-          {
-            title: 'Solve for x',
-            expression: `x = ${f1},\\; x = ${f2}`,
-            explanation: 'Solved each linear factor.',
-          }
-        );
-      } else {
+        if (isIntRoots) {
+          const f1 = Math.round(sorted[0]);
+          const f2 = Math.round(sorted[1]);
+          const term1 = f1 >= 0 ? `(x - ${f1})` : `(x + ${Math.abs(f1)})`;
+          const term2 = f2 >= 0 ? `(x - ${f2})` : `(x + ${Math.abs(f2)})`;
+
+          steps.push(
+            {
+              title: 'Factor the Quadratic',
+              expression: `${term1}${term2} = 0`,
+              explanation: `Found factors with roots ${f1} and ${f2}.`,
+            },
+            {
+              title: 'Apply Zero Product Property',
+              expression: `${term1.slice(1, -1)} = 0 \\;\\text{or}\\; ${term2.slice(1, -1)} = 0`,
+              explanation: 'Set each factor equal to zero.',
+            },
+            {
+              title: 'Solve for x',
+              expression: `x = ${f1},\\; x = ${f2}`,
+              explanation: 'Solved both linear factors.',
+            }
+          );
+        } else {
+          steps.push(
+            {
+              title: 'Calculate Discriminant',
+              expression: `\\Delta = b^2 - 4ac = ${fmtNum(disc)} > 0`,
+              explanation: 'A positive discriminant indicates two distinct real roots.',
+            },
+            {
+              title: 'Apply Quadratic Formula',
+              expression: `x = \\frac{-b \\pm \\sqrt{\\Delta}}{2a}`,
+              explanation: 'Substituted the coefficients into the quadratic formula.',
+            }
+          );
+        }
+
+        const solutions = sorted.map((r) => `x = ${fmtNum(r)}`);
+
+        return {
+          success: true,
+          equationType: 'Quadratic Equation (Degree 2)',
+          input: trimmed,
+          latexInput,
+          solutions,
+          exactSolutions: solutions,
+          steps,
+          verification: verifyNumericRoots(diffExpr, sorted),
+        };
+      }
+
+      if (Math.abs(disc) <= 1e-12) {
+        const root = cleanNum(-b / (2 * a), 10);
+
         steps.push(
           {
             title: 'Calculate Discriminant',
-            expression: `\\Delta = b^2 - 4ac = (${fmtNum(b)})^2 - 4(${fmtNum(a)})(${fmtNum(c)}) = ${fmtNum(disc)} > 0`,
-            explanation: 'Positive discriminant indicates two distinct real roots.',
+            expression: '\\Delta = b^2 - 4ac = 0',
+            explanation: 'The discriminant is zero, so there is one repeated real root.',
           },
           {
-            title: 'Apply Quadratic Formula',
-            expression: `x = \\frac{-b \\pm \\sqrt{\\Delta}}{2a} = \\frac{${fmtNum(-b)} \\pm \\sqrt{${fmtNum(disc)}}}{${fmtNum(2 * a)}}`,
-            explanation: 'Substituted coefficients into the quadratic formula.',
+            title: 'Solve',
+            expression: `x = \\frac{-b}{2a} = ${fmtNum(root)}`,
+            explanation: 'Calculated the repeated root.',
           }
         );
+
+        return {
+          success: true,
+          equationType: 'Quadratic Equation (Double Root)',
+          input: trimmed,
+          latexInput,
+          solutions: [`x = ${fmtNum(root)}`],
+          exactSolutions: [`x = ${fmtNum(root)}`],
+          steps,
+          verification: verifyNumericRoots(diffExpr, [root]),
+        };
       }
 
-      const sols = sorted.map((r) => `x = ${fmtNum(r)}`);
-      return {
-        success: true,
-        equationType: 'Quadratic Equation (Degree 2)',
-        input: trimmed,
-        latexInput,
-        solutions: sols,
-        exactSolutions: sols,
-        steps,
-        verification: verifyNumericRoots(diffExpr, sorted),
-      };
-    } else if (Math.abs(disc) <= 1e-12) {
-      const r = cleanNum(-b / (2 * a), 10);
-      steps.push(
-        {
-          title: 'Calculate Discriminant',
-          expression: `\\Delta = b^2 - 4ac = 0`,
-          explanation: 'Zero discriminant indicates one repeated real root (double root).',
-        },
-        {
-          title: 'Solve',
-          expression: `x = \\frac{-b}{2a} = ${fmtNum(r)}`,
-          explanation: 'Computed the vertex root.',
-        }
-      );
-      return {
-        success: true,
-        equationType: 'Quadratic Equation (Double Root)',
-        input: trimmed,
-        latexInput,
-        solutions: [`x = ${fmtNum(r)}`],
-        exactSolutions: [`x = ${fmtNum(r)}`],
-        steps,
-        verification: verifyNumericRoots(diffExpr, [r]),
-      };
-    } else {
-      // Complex roots
       const re = cleanNum(-b / (2 * a), 8);
       const im = cleanNum(Math.sqrt(-disc) / Math.abs(2 * a), 8);
+      const s1 = `x = ${fmtNum(re)} + ${fmtNum(im)}i`;
+      const s2 = `x = ${fmtNum(re)} - ${fmtNum(im)}i`;
+
       steps.push(
         {
           title: 'Calculate Discriminant',
-          expression: `\\Delta = b^2 - 4ac = ${fmtNum(disc)} < 0`,
-          explanation: 'Negative discriminant indicates a conjugate pair of complex roots.',
+          expression: `\\Delta = ${fmtNum(disc)} < 0`,
+          explanation: 'A negative discriminant indicates two complex conjugate roots.',
         },
         {
           title: 'Compute Complex Roots',
           expression: `x = ${fmtNum(re)} \\pm ${fmtNum(im)}i`,
-          explanation: 'Evaluated √(Δ) using the imaginary unit i = √(-1).',
+          explanation: 'Applied the quadratic formula using the imaginary unit.',
         }
       );
-      const s1 = `x = ${fmtNum(re)} + ${fmtNum(im)}i`;
-      const s2 = `x = ${fmtNum(re)} - ${fmtNum(im)}i`;
+
       return {
         success: true,
         equationType: 'Quadratic Equation (Complex Roots)',
@@ -472,60 +646,64 @@ export function solveEquation(rawInput: string): EquationSolveResult {
         steps,
         verification: {
           verified: true,
-          details: 'Complex conjugate pair verified analytically.',
+          details: 'Complex conjugate pair calculated from the quadratic formula.',
         },
       };
     }
   }
 
-  // 2) General numerical / transcendental / higher-degree root finder (bracket scan + Brent/bisection + Newton)
   try {
     const f = compileFunctionForGraph(diffExpr);
-    if (!f) throw new Error('Could not parse equation');
+    if (!f) throw new Error('Could not parse equation.');
 
-    const roots = findRealRootsInRange(f, -100, 100, 1500);
+    const roots = findRealRootsInRange(f, -100, 100, 3000);
+
     if (roots.length === 0) {
       return {
         success: false,
-        equationType: coeffs ? `Polynomial (Degree ${coeffs.length - 1})` : 'Transcendental / Nonlinear Equation',
+        equationType: coeffs
+          ? `Polynomial (Degree ${coeffs.length - 1})`
+          : 'Transcendental / Nonlinear Equation',
         input: trimmed,
         latexInput,
         solutions: [],
         exactSolutions: [],
-        steps: [
-          {
-            title: 'Domain Scan [-100, 100]',
-            expression: `${latexInput}`,
-            explanation: 'Scanned across [-100, 100]; no real sign-change or tangent roots detected.',
-          },
-        ],
-        verification: { verified: false, details: 'No real roots found in [-100, 100].' },
+        steps: [{
+          title: 'Numerical Root Search',
+          expression: latexInput,
+          explanation: 'No real roots were detected in the search interval [-100, 100].',
+        }],
+        verification: {
+          verified: false,
+          details: 'No real roots detected in the selected search interval.',
+        },
         error: 'No real roots found in [-100, 100].',
       };
     }
 
-    const sols = roots.map((r) => `x ≈ ${fmtNum(r)}`);
+    const solutions = roots.map((r) => `x ≈ ${fmtNum(r)}`);
+
     return {
       success: true,
       equationType: coeffs
         ? `Polynomial Equation (Degree ${coeffs.length - 1})`
-        : /log|ln|\^|exp/.test(diffExpr)
+        : /log|ln|^|exp/.test(diffExpr)
           ? 'Exponential / Logarithmic Equation'
           : 'Nonlinear Equation',
       input: trimmed,
       latexInput,
-      solutions: sols,
-      exactSolutions: sols,
+      solutions,
+      exactSolutions: solutions,
       steps: [
         {
-          title: 'Rewrite as Root-Finding Problem f(x) = 0',
+          title: 'Rewrite as Root-Finding Problem',
           expression: `f(x) = ${lhs} - (${rhs}) = 0`,
-          explanation: 'Moved all expressions to one side to locate zeros of f(x).',
+          explanation: 'Moved all terms to one side to find the zeros of the function.',
         },
         {
-          title: 'Bracket & Refine Roots (Hybrid Bisection-Secant)',
-          expression: sols.join(',\\; '),
-          explanation: `Located ${roots.length} real root(s) refined to 1e-10 tolerance.`,
+          title: 'Numerical Root Search',
+          expression: solutions.join(',\\; '),
+          explanation: `Detected ${roots.length} real root(s) using interval scanning and numerical refinement.`,
         },
       ],
       verification: verifyNumericRoots(diffExpr, roots),
@@ -540,23 +718,124 @@ export function solveEquation(rawInput: string): EquationSolveResult {
       exactSolutions: [],
       steps: [],
       verification: { verified: false, details: 'Parse error' },
-      error: err instanceof Error ? err.message : 'Invalid equation syntax',
+      error: err instanceof Error ? err.message : 'Invalid equation syntax.',
     };
   }
 }
 
-function verifyNumericRoots(diffExpr: string, roots: number[]): { verified: boolean; details: string } {
+function verifyNumericRoots(
+  diffExpr: string,
+  roots: number[]
+): { verified: boolean; details: string } {
   const f = compileFunctionForGraph(diffExpr);
-  if (!f) return { verified: false, details: 'Unable to compile check' };
-  let maxErr = 0;
-  for (const r of roots) {
-    const val = Math.abs(f(r));
-    if (Number.isFinite(val)) maxErr = Math.max(maxErr, val);
+
+  if (!f) {
+    return { verified: false, details: 'Unable to compile verification function.' };
   }
+
+  let maxError = 0;
+
+  for (const root of roots) {
+    const value = Math.abs(f(root));
+
+    if (!Number.isFinite(value)) {
+      return { verified: false, details: 'A root produced a non-finite residual.' };
+    }
+
+    maxError = Math.max(maxError, value);
+  }
+
   return {
-    verified: maxErr < 1e-5,
-    details: `Checked f(root) = 0 -> max residual ${maxErr.toExponential(2)}`,
+    verified: maxError < 1e-5,
+    details: `Checked f(root) = 0; maximum residual = ${maxError.toExponential(2)}`,
   };
+}
+
+/**
+ * Bisection refinement for a bracketed root.
+ */
+function bisectRoot(
+  f: (x: number) => number,
+  start: number,
+  end: number
+): number | null {
+  let lo = start;
+  let hi = end;
+  let fLo = f(lo);
+  let fHi = f(hi);
+
+  if (!Number.isFinite(fLo) || !Number.isFinite(fHi)) return null;
+  if (Math.abs(fLo) < 1e-12) return lo;
+  if (Math.abs(fHi) < 1e-12) return hi;
+  if (fLo * fHi > 0) return null;
+
+  for (let i = 0; i < 80; i++) {
+    const mid = (lo + hi) / 2;
+    const fMid = f(mid);
+
+    if (!Number.isFinite(fMid)) return null;
+    if (Math.abs(fMid) < 1e-12 || Math.abs(hi - lo) < 1e-12) {
+      return mid;
+    }
+
+    if (fLo * fMid <= 0) {
+      hi = mid;
+      fHi = fMid;
+    } else {
+      lo = mid;
+      fLo = fMid;
+    }
+  }
+
+  return (lo + hi) / 2;
+}
+
+/**
+ * Refine a possible tangent root using numerical minimization of |f(x)|.
+ * This helps detect even-multiplicity roots that do not change sign.
+ */
+function refineTangentRoot(
+  f: (x: number) => number,
+  start: number,
+  end: number
+): number | null {
+  let lo = start;
+  let hi = end;
+
+  const golden = (Math.sqrt(5) - 1) / 2;
+  let x1 = hi - golden * (hi - lo);
+  let x2 = lo + golden * (hi - lo);
+
+  const objective = (x: number) => {
+    const value = f(x);
+    return Number.isFinite(value) ? Math.abs(value) : Infinity;
+  };
+
+  let y1 = objective(x1);
+  let y2 = objective(x2);
+
+  for (let i = 0; i < 70; i++) {
+    if (y1 > y2) {
+      lo = x1;
+      x1 = x2;
+      y1 = y2;
+      x2 = lo + golden * (hi - lo);
+      y2 = objective(x2);
+    } else {
+      hi = x2;
+      x2 = x1;
+      y2 = y1;
+      x1 = hi - golden * (hi - lo);
+      y1 = objective(x1);
+    }
+  }
+
+  const candidate = (lo + hi) / 2;
+  const residual = objective(candidate);
+
+  return Number.isFinite(residual) && residual < 1e-7
+    ? candidate
+    : null;
 }
 
 export function findRealRootsInRange(
@@ -565,56 +844,70 @@ export function findRealRootsInRange(
   xMax: number,
   samples = 600
 ): number[] {
-  const roots: number[] = [];
-  const step = (xMax - xMin) / samples;
-  let prevX = xMin;
-  let prevY = f(prevX);
+  if (
+    !Number.isFinite(xMin) ||
+    !Number.isFinite(xMax) ||
+    xMax <= xMin
+  ) {
+    return [];
+  }
 
-  const addRoot = (r: number) => {
-    const clean = cleanNum(r, 8);
-    if (!roots.some((existing) => Math.abs(existing - clean) < 1e-4)) {
-      roots.push(clean);
+  const safeSamples = Math.max(50, Math.min(20000, Math.floor(samples)));
+  const roots: number[] = [];
+  const step = (xMax - xMin) / safeSamples;
+
+  const addRoot = (root: number) => {
+    if (!Number.isFinite(root)) return;
+
+    const cleaned = cleanNum(root, 8);
+
+    if (!roots.some((existing) => Math.abs(existing - cleaned) < 1e-5)) {
+      roots.push(cleaned);
     }
   };
 
-  for (let i = 1; i <= samples; i++) {
-    const curX = xMin + i * step;
-    const curY = f(curX);
+  let prevX = xMin;
+  let prevY = f(prevX);
 
-    if (Number.isFinite(curY) && Math.abs(curY) < 1e-10) {
-      addRoot(curX);
-    } else if (
+  for (let i = 1; i <= safeSamples; i++) {
+    const currentX = xMin + i * step;
+    const currentY = f(currentX);
+
+    if (Number.isFinite(currentY) && Math.abs(currentY) < 1e-10) {
+      addRoot(currentX);
+    }
+
+    if (
       Number.isFinite(prevY) &&
-      Number.isFinite(curY) &&
-      prevY * curY < 0
+      Number.isFinite(currentY) &&
+      prevY * currentY < 0
     ) {
-      // Avoid vertical asymptote jump
-      if (Math.abs(curY - prevY) < 1e4) {
-        let lo = prevX;
-        let hi = curX;
-        let fLo = prevY;
-        for (let iter = 0; iter < 50; iter++) {
-          const mid = 0.5 * (lo + hi);
-          const fMid = f(mid);
-          if (!Number.isFinite(fMid)) break;
-          if (Math.abs(fMid) < 1e-12) {
-            lo = mid;
-            hi = mid;
-            break;
-          }
-          if (fLo * fMid <= 0) {
-            hi = mid;
-          } else {
-            lo = mid;
-            fLo = fMid;
-          }
-        }
-        const candidate = 0.5 * (lo + hi);
-        if (Math.abs(f(candidate)) < 1e-4) addRoot(candidate);
+      const root = bisectRoot(f, prevX, currentX);
+      if (root !== null) addRoot(root);
+    }
+
+    // Detect a local minimum of |f|, which may be a repeated/tangent root.
+    if (i >= 2 && Number.isFinite(prevY) && Number.isFinite(currentY)) {
+      const beforeX = currentX - 2 * step;
+      const beforeY = f(beforeX);
+
+      if (
+        Number.isFinite(beforeY) &&
+        Math.abs(prevY) <= Math.abs(beforeY) &&
+        Math.abs(prevY) <= Math.abs(currentY)
+      ) {
+        const tangentRoot = refineTangentRoot(
+          f,
+          beforeX,
+          currentX
+        );
+
+        if (tangentRoot !== null) addRoot(tangentRoot);
       }
     }
-    prevX = curX;
-    prevY = curY;
+
+    prevX = currentX;
+    prevY = currentY;
   }
 
   return roots.sort((a, b) => a - b);
@@ -622,13 +915,24 @@ export function findRealRootsInRange(
 
 // ---------- CALCULUS & ALGEBRA LAB ----------
 
-export function computeSymbolicDerivative(rawExpr: string, variable = 'x', order = 1) {
+export function computeSymbolicDerivative(
+  rawExpr: string,
+  variable = 'x',
+  order = 1
+) {
+  if (!Number.isInteger(order) || order < 0 || order > 20) {
+    throw new Error('Derivative order must be an integer between 0 and 20.');
+  }
+
   const expr = normalizeMathExpression(rawExpr);
   let node = math.parse(expr);
+
   for (let i = 0; i < order; i++) {
     node = math.derivative(node, variable);
   }
+
   const simplified = math.simplify(node);
+
   return {
     result: simplified.toString(),
     latex: simplified.toTex(),
@@ -641,6 +945,10 @@ export function computeDefiniteIntegral(
   b: number,
   n = 1000
 ): { value: number; formatted: string } {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) {
+    throw new Error('Integration bounds must be finite numbers.');
+  }
+
   const f = compileFunctionForGraph(rawExpr);
   if (!f) throw new Error('Invalid integrand expression');
   if (a === b) return { value: 0, formatted: '0' };
@@ -648,18 +956,35 @@ export function computeDefiniteIntegral(
   const sign = b < a ? -1 : 1;
   const lo = Math.min(a, b);
   const hi = Math.max(a, b);
-  const steps = n % 2 === 0 ? n : n + 1;
+  const steps = Math.max(2, Math.min(200000, Math.floor(n / 2) * 2));
   const h = (hi - lo) / steps;
-  let sum = (f(lo) || 0) + (f(hi) || 0);
-  for (let i = 1; i < steps; i++) {
-    const val = f(lo + i * h);
-    if (Number.isFinite(val)) {
-      sum += (i % 2 === 0 ? 2 : 4) * val;
-    }
+
+  const first = f(lo);
+  const last = f(hi);
+
+  if (!Number.isFinite(first) || !Number.isFinite(last)) {
+    throw new Error('The integrand is undefined at an integration boundary.');
   }
-  const raw = sign * (h / 3) * sum;
-  const cleaned = cleanNum(raw, 8);
-  return { value: cleaned, formatted: fmtNum(cleaned, 8) };
+
+  let sum = first + last;
+
+  for (let i = 1; i < steps; i++) {
+    const value = f(lo + i * h);
+
+    if (!Number.isFinite(value)) {
+      throw new Error('The integrand is undefined inside the integration interval.');
+    }
+
+    sum += (i % 2 === 0 ? 2 : 4) * value;
+  }
+
+  const result = sign * (h / 3) * sum;
+  const cleaned = cleanNum(result, 8);
+
+  return {
+    value: cleaned,
+    formatted: fmtNum(cleaned, 8),
+  };
 }
 
 export function computeDoubleIntegral(
@@ -670,21 +995,45 @@ export function computeDoubleIntegral(
   yMax: number,
   n = 60
 ): { value: number; formatted: string } {
+  if (
+    ![xMin, xMax, yMin, yMax].every(Number.isFinite) ||
+    xMax === xMin ||
+    yMax === yMin
+  ) {
+    throw new Error('Invalid integration bounds.');
+  }
+
   const cleaned = normalizeMathExpression(rawExpr);
   const compiled = math.compile(cleaned);
-  const hx = (xMax - xMin) / n;
-  const hy = (yMax - yMin) / n;
+  const count = Math.max(2, Math.min(500, Math.floor(n)));
+  const hx = (xMax - xMin) / count;
+  const hy = (yMax - yMin) / count;
+
   let total = 0;
-  for (let i = 0; i < n; i++) {
+
+  for (let i = 0; i < count; i++) {
     const x = xMin + (i + 0.5) * hx;
-    for (let j = 0; j < n; j++) {
+
+    for (let j = 0; j < count; j++) {
       const y = yMin + (j + 0.5) * hy;
-      const v = Number(compiled.evaluate({ x, y, ln: Math.log, log10: Math.log10 }));
-      if (Number.isFinite(v)) total += v;
+      const value = Number(
+        compiled.evaluate({ x, y, ln: Math.log, log10: Math.log10 })
+      );
+
+      if (!Number.isFinite(value)) {
+        throw new Error('The integrand is undefined in the integration region.');
+      }
+
+      total += value;
     }
   }
-  const res = cleanNum(total * hx * hy, 6);
-  return { value: res, formatted: fmtNum(res, 6) };
+
+  const result = cleanNum(total * hx * hy, 6);
+
+  return {
+    value: result,
+    formatted: fmtNum(result, 6),
+  };
 }
 
 export function computeLimit(
@@ -696,33 +1045,92 @@ export function computeLimit(
 
   if (target === 'inf' || target === '-inf') {
     const sign = target === 'inf' ? 1 : -1;
-    const v1 = f(sign * 1e4);
-    const v2 = f(sign * 1e6);
-    if (Math.abs(v2) > 1e8) {
-      const infStr = v2 > 0 ? '∞' : '-∞';
-      return { value: infStr, exists: true, left: infStr, right: infStr };
+    const probes = [1e2, 1e3, 1e4, 1e5, 1e6].map((x) => f(sign * x));
+    const last = probes[probes.length - 1];
+
+    if (!Number.isFinite(last)) {
+      return {
+        value: 'Does not converge',
+        exists: false,
+        left: '—',
+        right: '—',
+      };
     }
-    if (Math.abs(v2 - v1) < 1e-3 && Number.isFinite(v2)) {
-      const val = fmtNum(v2, 6);
-      return { value: val, exists: true, left: val, right: val };
+
+    if (Math.abs(last) > 1e8) {
+      const value = last > 0 ? '∞' : '-∞';
+      return { value, exists: true, left: value, right: value };
     }
-    return { value: 'Does not converge', exists: false, left: '—', right: '—' };
+
+    const previous = probes[probes.length - 2];
+
+    if (
+      Number.isFinite(previous) &&
+      Math.abs(last - previous) < 1e-5 * Math.max(1, Math.abs(last))
+    ) {
+      const value = fmtNum(last, 6);
+      return { value, exists: true, left: value, right: value };
+    }
+
+    return {
+      value: 'Does not converge (numerical estimate)',
+      exists: false,
+      left: '—',
+      right: '—',
+    };
   }
 
-  const eps = [1e-4, 1e-6, 1e-8];
-  const leftVals = eps.map((e) => f(target - e));
-  const rightVals = eps.map((e) => f(target + e));
-  const l = leftVals[2];
-  const r = rightVals[2];
-
-  const lStr = Number.isFinite(l) ? (Math.abs(l) > 1e7 ? (l > 0 ? '∞' : '-∞') : fmtNum(l, 6)) : 'Undefined';
-  const rStr = Number.isFinite(r) ? (Math.abs(r) > 1e7 ? (r > 0 ? '∞' : '-∞') : fmtNum(r, 6)) : 'Undefined';
-
-  if (Number.isFinite(l) && Number.isFinite(r) && Math.abs(l - r) < 1e-3) {
-    const avg = (l + r) / 2;
-    return { value: fmtNum(avg, 6), exists: true, left: lStr, right: rStr };
+  if (!Number.isFinite(target)) {
+    throw new Error('Limit target must be a finite number.');
   }
-  return { value: 'Does not exist (L ≠ R)', exists: false, left: lStr, right: rStr };
+
+  const eps = [1e-3, 1e-4, 1e-5, 1e-6, 1e-7];
+  const leftValues = eps.map((e) => f(target - e));
+  const rightValues = eps.map((e) => f(target + e));
+
+  const left = leftValues[leftValues.length - 1];
+  const right = rightValues[rightValues.length - 1];
+
+  const formatSide = (value: number): string => {
+    if (!Number.isFinite(value)) return 'Undefined';
+    if (Math.abs(value) > 1e7) return value > 0 ? '∞' : '-∞';
+    return fmtNum(value, 6);
+  };
+
+  const leftString = formatSide(left);
+  const rightString = formatSide(right);
+
+  const leftStable = leftValues.slice(-3).every(
+    (v) => Number.isFinite(v) &&
+      Math.abs(v - left) < 1e-3 * Math.max(1, Math.abs(left))
+  );
+
+  const rightStable = rightValues.slice(-3).every(
+    (v) => Number.isFinite(v) &&
+      Math.abs(v - right) < 1e-3 * Math.max(1, Math.abs(right))
+  );
+
+  if (
+    Number.isFinite(left) &&
+    Number.isFinite(right) &&
+    leftStable &&
+    rightStable &&
+    Math.abs(left - right) < 1e-3 * Math.max(1, Math.abs(left), Math.abs(right))
+  ) {
+    return {
+      value: fmtNum((left + right) / 2, 6),
+      exists: true,
+      left: leftString,
+      right: rightString,
+    };
+  }
+
+  return {
+    value: 'Does not exist (L ≠ R)',
+    exists: false,
+    left: leftString,
+    right: rightString,
+  };
 }
 
 export function computeSummation(
@@ -731,33 +1139,80 @@ export function computeSummation(
   start: number,
   end: number
 ): { value: number; formatted: string } {
-  const cleaned = normalizeMathExpression(rawExpr);
-  const compiled = math.compile(cleaned);
-  let sum = 0;
-  for (let k = Math.round(start); k <= Math.round(end); k++) {
-    const val = Number(compiled.evaluate({ [variable]: k, ln: Math.log, log10: Math.log10 }));
-    if (Number.isFinite(val)) sum += val;
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    throw new Error('Summation bounds must be finite.');
   }
-  const c = cleanNum(sum, 8);
-  return { value: c, formatted: fmtNum(c, 8) };
+
+  const first = Math.round(start);
+  const last = Math.round(end);
+
+  if (last < first) {
+    throw new Error('Summation end must not be smaller than start.');
+  }
+
+  if (last - first > 1000000) {
+    throw new Error('Summation range is too large.');
+  }
+
+  const compiled = math.compile(normalizeMathExpression(rawExpr));
+  let sum = 0;
+
+  for (let k = first; k <= last; k++) {
+    const value = Number(
+      compiled.evaluate({
+        [variable]: k,
+        ln: Math.log,
+        log10: Math.log10,
+      })
+    );
+
+    if (!Number.isFinite(value)) {
+      throw new Error(`Invalid summation term at ${variable} = ${k}.`);
+    }
+
+    sum += value;
+  }
+
+  const result = cleanNum(sum, 8);
+
+  return {
+    value: result,
+    formatted: fmtNum(result, 8),
+  };
 }
 
-export function computeTaylorSeries(rawExpr: string, center = 0, degree = 5): string {
+export function computeTaylorSeries(
+  rawExpr: string,
+  center = 0,
+  degree = 5
+): string {
+  if (!Number.isInteger(degree) || degree < 0 || degree > 20) {
+    throw new Error('Taylor degree must be an integer between 0 and 20.');
+  }
+
   const expr = normalizeMathExpression(rawExpr);
   let node = math.parse(expr);
   const terms: string[] = [];
-  let fact = 1;
+  let factorial = 1;
 
   for (let n = 0; n <= degree; n++) {
     if (n > 0) {
-      fact *= n;
+      factorial *= n;
       node = math.derivative(node, 'x');
     }
-    const val = Number(node.evaluate({ x: center, ln: Math.log, log10: Math.log10 }));
-    const coef = cleanNum(val / fact, 6);
-    if (Math.abs(coef) < 1e-10) continue;
 
-    const varPart =
+    const value = Number(
+      node.evaluate({ x: center, ln: Math.log, log10: Math.log10 })
+    );
+
+    if (!Number.isFinite(value)) {
+      throw new Error('Could not evaluate a Taylor coefficient.');
+    }
+
+    const coefficient = cleanNum(value / factorial, 8);
+    if (Math.abs(coefficient) < 1e-10) continue;
+
+    const variablePart =
       n === 0
         ? ''
         : center === 0
@@ -768,17 +1223,29 @@ export function computeTaylorSeries(rawExpr: string, center = 0, degree = 5): st
             ? `(x - ${center})`
             : `(x - ${center})^${n}`;
 
-    const absCoef = Math.abs(coef);
-    const coefStr = varPart && Math.abs(absCoef - 1) < 1e-9 ? '' : fmtNum(absCoef, 4);
-    const sign = coef >= 0 ? (terms.length > 0 ? ' + ' : '') : terms.length > 0 ? ' - ' : '-';
-    terms.push(`${sign}${coefStr}${varPart}`);
+    const absoluteCoefficient = Math.abs(coefficient);
+    const coefficientString =
+      variablePart && Math.abs(absoluteCoefficient - 1) < 1e-9
+        ? ''
+        : fmtNum(absoluteCoefficient, 6);
+
+    const sign =
+      coefficient >= 0
+        ? terms.length > 0 ? ' + ' : ''
+        : terms.length > 0 ? ' - ' : '-';
+
+    terms.push(`${sign}${coefficientString}${variablePart}`);
   }
+
   return terms.length > 0 ? terms.join('') : '0';
 }
 
-export function computeGradient(rawExpr: string): { gx: string; gy: string; gz: string } {
+export function computeGradient(
+  rawExpr: string
+): { gx: string; gy: string; gz: string } {
   const expr = normalizeMathExpression(rawExpr);
   const node = math.parse(expr);
+
   return {
     gx: math.simplify(math.derivative(node, 'x')).toString(),
     gy: math.simplify(math.derivative(node, 'y')).toString(),
@@ -786,19 +1253,35 @@ export function computeGradient(rawExpr: string): { gx: string; gy: string; gz: 
   };
 }
 
-export function computeDivergence(fx: string, fy: string, fz: string): string {
-  const dx = math.simplify(math.derivative(math.parse(normalizeMathExpression(fx)), 'x')).toString();
-  const dy = math.simplify(math.derivative(math.parse(normalizeMathExpression(fy)), 'y')).toString();
-  const dz = math.simplify(math.derivative(math.parse(normalizeMathExpression(fz)), 'z')).toString();
+export function computeDivergence(
+  fx: string,
+  fy: string,
+  fz: string
+): string {
+  const dx = math.simplify(
+    math.derivative(math.parse(normalizeMathExpression(fx)), 'x')
+  ).toString();
+
+  const dy = math.simplify(
+    math.derivative(math.parse(normalizeMathExpression(fy)), 'y')
+  ).toString();
+
+  const dz = math.simplify(
+    math.derivative(math.parse(normalizeMathExpression(fz)), 'z')
+  ).toString();
+
   return math.simplify(`(${dx}) + (${dy}) + (${dz})`).toString();
 }
 
-export function simplifyAlgebra(rawExpr: string): { simplified: string; latex: string } {
+export function simplifyAlgebra(
+  rawExpr: string
+): { simplified: string; latex: string } {
   const expr = normalizeMathExpression(rawExpr);
-  const s = math.simplify(expr);
+  const simplified = math.simplify(expr);
+
   return {
-    simplified: s.toString(),
-    latex: s.toTex(),
+    simplified: simplified.toString(),
+    latex: simplified.toTex(),
   };
 }
 
@@ -807,25 +1290,47 @@ export function simplifyAlgebra(rawExpr: string): { simplified: string; latex: s
 export function computeMatrixRank(matrix: number[][]): number {
   const m = matrix.length;
   const n = matrix[0]?.length ?? 0;
+
+  if (m === 0 || n === 0) return 0;
+  if (matrix.some((row) => row.length !== n)) {
+    throw new Error('Matrix rows must have the same number of columns.');
+  }
+
   const mat = matrix.map((row) => [...row]);
   let rank = 0;
+
   for (let col = 0; col < n && rank < m; col++) {
     let pivot = rank;
+
     for (let i = rank + 1; i < m; i++) {
-      if (Math.abs(mat[i][col]) > Math.abs(mat[pivot][col])) pivot = i;
+      if (Math.abs(mat[i][col]) > Math.abs(mat[pivot][col])) {
+        pivot = i;
+      }
     }
+
     if (Math.abs(mat[pivot][col]) < 1e-10) continue;
+
     [mat[rank], mat[pivot]] = [mat[pivot], mat[rank]];
-    const div = mat[rank][col];
-    for (let j = col; j < n; j++) mat[rank][j] /= div;
+
+    const divisor = mat[rank][col];
+
+    for (let j = col; j < n; j++) {
+      mat[rank][j] /= divisor;
+    }
+
     for (let i = 0; i < m; i++) {
       if (i !== rank && Math.abs(mat[i][col]) > 1e-10) {
         const factor = mat[i][col];
-        for (let j = col; j < n; j++) mat[i][j] -= factor * mat[rank][j];
+
+        for (let j = col; j < n; j++) {
+          mat[i][j] -= factor * mat[rank][j];
+        }
       }
     }
+
     rank++;
   }
+
   return rank;
 }
 
@@ -833,46 +1338,111 @@ export function computeMatrixOperation(
   op: 'add' | 'sub' | 'mul' | 'det' | 'inv' | 'transpose' | 'rank' | 'eigs',
   A: number[][],
   B?: number[][]
-): { label: string; scalar?: string; matrix?: number[][]; vectors?: string[] } {
+): {
+  label: string;
+  scalar?: string;
+  matrix?: number[][];
+  vectors?: string[];
+} {
+  if (!Array.isArray(A) || A.length === 0) {
+    throw new Error('Matrix A must not be empty.');
+  }
+
+  if (A.some((row) => !Array.isArray(row) || row.length !== A[0].length)) {
+    throw new Error('Matrix A must be rectangular.');
+  }
+
   if (op === 'add' && B) {
-    const res = math.add(A, B) as number[][];
-    return { label: 'A + B', matrix: res.map((r) => r.map((v) => cleanNum(v, 6))) };
+    const result = math.add(A, B) as number[][];
+    return {
+      label: 'A + B',
+      matrix: result.map((row) => row.map((v) => cleanNum(v, 6))),
+    };
   }
+
   if (op === 'sub' && B) {
-    const res = math.subtract(A, B) as number[][];
-    return { label: 'A − B', matrix: res.map((r) => r.map((v) => cleanNum(v, 6))) };
+    const result = math.subtract(A, B) as number[][];
+    return {
+      label: 'A − B',
+      matrix: result.map((row) => row.map((v) => cleanNum(v, 6))),
+    };
   }
+
   if (op === 'mul' && B) {
-    const res = math.multiply(A, B) as number[][];
-    return { label: 'A × B', matrix: res.map((r) => r.map((v) => cleanNum(v, 6))) };
+    const result = math.multiply(A, B) as number[][];
+    return {
+      label: 'A × B',
+      matrix: result.map((row) => row.map((v) => cleanNum(v, 6))),
+    };
   }
+
   if (op === 'det') {
-    const d = Number(math.det(A));
-    return { label: 'det(A)', scalar: fmtNum(d, 8) };
+    if (A.length !== A[0].length) {
+      throw new Error('Determinant requires a square matrix.');
+    }
+
+    return {
+      label: 'det(A)',
+      scalar: fmtNum(Number(math.det(A)), 8),
+    };
   }
+
   if (op === 'inv') {
-    const det = Number(math.det(A));
-    if (Math.abs(det) < 1e-10) throw new Error('Matrix is singular (det = 0), inverse does not exist.');
-    const inv = math.inv(A) as number[][];
-    return { label: 'A⁻¹', matrix: inv.map((r) => r.map((v) => cleanNum(v, 6))) };
+    if (A.length !== A[0].length) {
+      throw new Error('Inverse requires a square matrix.');
+    }
+
+    const determinant = Number(math.det(A));
+
+    if (Math.abs(determinant) < 1e-10) {
+      throw new Error('Matrix is singular; inverse does not exist.');
+    }
+
+    const inverse = math.inv(A) as number[][];
+
+    return {
+      label: 'A⁻¹',
+      matrix: inverse.map((row) => row.map((v) => cleanNum(v, 6))),
+    };
   }
+
   if (op === 'transpose') {
-    const t = math.transpose(A) as number[][];
-    return { label: 'Aᵀ', matrix: t.map((r) => r.map((v) => cleanNum(v, 6))) };
+    const transposed = math.transpose(A) as number[][];
+
+    return {
+      label: 'Aᵀ',
+      matrix: transposed.map((row) => row.map((v) => cleanNum(v, 6))),
+    };
   }
+
   if (op === 'rank') {
-    return { label: 'rank(A)', scalar: String(computeMatrixRank(A)) };
+    return {
+      label: 'rank(A)',
+      scalar: String(computeMatrixRank(A)),
+    };
   }
+
   if (op === 'eigs') {
-    const res = math.eigs(A);
-    const values = (res.values as Array<number | { re: number; im: number }>).map((v) =>
-      typeof v === 'number'
-        ? fmtNum(v, 5)
-        : `${fmtNum(v.re, 4)} ${v.im >= 0 ? '+' : '-'} ${fmtNum(Math.abs(v.im), 4)}i`
+    if (A.length !== A[0].length) {
+      throw new Error('Eigenvalues require a square matrix.');
+    }
+
+    const result = math.eigs(A);
+    const values = (
+      result.values as Array<number | { re: number; im: number }>
+    ).map((value) =>
+      typeof value === 'number'
+        ? fmtNum(value, 5)
+        : `${fmtNum(value.re, 4)} ${value.im >= 0 ? '+' : '-'} ${fmtNum(Math.abs(value.im), 4)}i`
     );
-    return { label: 'Eigenvalues (λ)', vectors: values };
+
+    return {
+      label: 'Eigenvalues (λ)',
+      vectors: values,
+    };
   }
-  throw new Error('Unsupported matrix operation');
+
+  throw new Error('Unsupported matrix operation or missing matrix B.');
 }
 
 // ---------- GRAPH ANALYSIS ----------
@@ -883,52 +1453,80 @@ export function analyzeGraphFunction(
   xMax: number
 ): FunctionAnalysis {
   const f = compileFunctionForGraph(rawExpr);
-  if (!f) {
+
+  if (!f || !Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) {
     return {
       roots: [],
       extrema: [],
       inflections: [],
       yIntercept: null,
       symmetry: null,
-      domainNote: 'Invalid expression',
+      domainNote: 'Invalid expression or range',
       rangeEstimate: null,
     };
   }
 
-  const roots = findRealRootsInRange(f, xMin, xMax, 500);
+  const roots = findRealRootsInRange(f, xMin, xMax, 1000);
   const extrema: Array<{ x: number; y: number; type: 'min' | 'max' }> = [];
   const inflections: Array<{ x: number; y: number }> = [];
 
-  const samples = 300;
+  const samples = 500;
   const h = (xMax - xMin) / samples;
-  let minVal = Infinity;
-  let maxVal = -Infinity;
+  let minValue = Infinity;
+  let maxValue = -Infinity;
   let validCount = 0;
 
-  const df = (x: number) => (f(x + 1e-4) - f(x - 1e-4)) / 2e-4;
-  const d2f = (x: number) => (f(x + 1e-3) - 2 * f(x) + f(x - 1e-3)) / 1e-6;
+  const df = (x: number) => {
+    const left = f(x - 1e-5);
+    const right = f(x + 1e-5);
 
-  let prevDf = df(xMin + h);
-  let prevD2f = d2f(xMin + h);
+    return Number.isFinite(left) && Number.isFinite(right)
+      ? (right - left) / 2e-5
+      : NaN;
+  };
+
+  const d2f = (x: number) => {
+    const left = f(x - 1e-3);
+    const center = f(x);
+    const right = f(x + 1e-3);
+
+    return Number.isFinite(left) &&
+      Number.isFinite(center) &&
+      Number.isFinite(right)
+      ? (right - 2 * center + left) / 1e-6
+      : NaN;
+  };
+
+  let previousDf = df(xMin + h);
+  let previousD2f = d2f(xMin + h);
 
   for (let i = 1; i < samples; i++) {
     const x = xMin + i * h;
     const y = f(x);
+
     if (Number.isFinite(y)) {
       validCount++;
-      if (y < minVal) minVal = y;
-      if (y > maxVal) maxVal = y;
+      minValue = Math.min(minValue, y);
+      maxValue = Math.max(maxValue, y);
     }
 
-    const curDf = df(x);
-    if (Number.isFinite(prevDf) && Number.isFinite(curDf) && prevDf * curDf < 0 && Math.abs(curDf - prevDf) < 1e4) {
+    const currentDf = df(x);
+
+    if (
+      Number.isFinite(previousDf) &&
+      Number.isFinite(currentDf) &&
+      previousDf * currentDf < 0
+    ) {
       let lo = x - h;
       let hi = x;
-      let dLo = prevDf;
-      for (let iter = 0; iter < 24; iter++) {
-        const mid = 0.5 * (lo + hi);
+      let dLo = previousDf;
+
+      for (let iteration = 0; iteration < 35; iteration++) {
+        const mid = (lo + hi) / 2;
         const dMid = df(mid);
+
         if (!Number.isFinite(dMid)) break;
+
         if (dLo * dMid <= 0) {
           hi = mid;
         } else {
@@ -936,50 +1534,83 @@ export function analyzeGraphFunction(
           dLo = dMid;
         }
       }
-      const xPeak = cleanNum(0.5 * (lo + hi), 4);
-      const yPeak = cleanNum(f(xPeak), 4);
-      if (Number.isFinite(yPeak) && !extrema.some((e) => Math.abs(e.x - xPeak) < 0.05)) {
+
+      const peakX = cleanNum((lo + hi) / 2, 5);
+      const peakY = cleanNum(f(peakX), 5);
+
+      if (
+        Number.isFinite(peakY) &&
+        !extrema.some((item) => Math.abs(item.x - peakX) < 0.05)
+      ) {
         extrema.push({
-          x: xPeak,
-          y: yPeak,
-          type: prevDf < 0 && curDf > 0 ? 'min' : 'max',
+          x: peakX,
+          y: peakY,
+          type: previousDf < 0 && currentDf > 0 ? 'min' : 'max',
         });
-        if (Math.abs(yPeak) < 1e-3 && !roots.some((r) => Math.abs(r - xPeak) < 1e-2)) {
-          roots.push(cleanNum(xPeak, 4));
+
+        if (
+          Math.abs(peakY) < 1e-5 &&
+          !roots.some((root) => Math.abs(root - peakX) < 1e-3)
+        ) {
+          roots.push(peakX);
           roots.sort((a, b) => a - b);
         }
       }
     }
-    prevDf = curDf;
 
-    const curD2f = d2f(x);
-    if (Number.isFinite(prevD2f) && Number.isFinite(curD2f) && prevD2f * curD2f < 0 && Math.abs(curD2f - prevD2f) < 1e4) {
-      const xInf = cleanNum(x - h / 2, 4);
-      const yInf = cleanNum(f(xInf), 4);
-      if (Number.isFinite(yInf) && !inflections.some((p) => Math.abs(p.x - xInf) < 0.08)) {
-        inflections.push({ x: xInf, y: yInf });
+    previousDf = currentDf;
+
+    const currentD2f = d2f(x);
+
+    if (
+      Number.isFinite(previousD2f) &&
+      Number.isFinite(currentD2f) &&
+      previousD2f * currentD2f < 0
+    ) {
+      const inflectionX = cleanNum(x - h / 2, 5);
+      const inflectionY = cleanNum(f(inflectionX), 5);
+
+      if (
+        Number.isFinite(inflectionY) &&
+        !inflections.some((point) => Math.abs(point.x - inflectionX) < 0.08)
+      ) {
+        inflections.push({ x: inflectionX, y: inflectionY });
       }
     }
-    prevD2f = curD2f;
+
+    previousD2f = currentD2f;
   }
 
-  const y0 = f(0);
-  const yIntercept = Number.isFinite(y0) ? cleanNum(y0, 5) : null;
+  const yValue = f(0);
+  const yIntercept = Number.isFinite(yValue) ? cleanNum(yValue, 5) : null;
 
-  // Detect quadratic axis of symmetry or even/odd symmetry
   let symmetry: string | null = null;
-  const coeffs = extractPolynomialCoefficients(
+
+  const coefficients = extractPolynomialCoefficients(
     normalizeMathExpression(rawExpr.replace(/^y\s*=\s*/i, '')),
     'x'
   );
-  if (coeffs && coeffs.length === 3 && Math.abs(coeffs[2]) > 1e-9) {
-    const axis = cleanNum(-coeffs[1] / (2 * coeffs[2]), 4);
+
+  if (
+    coefficients &&
+    coefficients.length === 3 &&
+    Math.abs(coefficients[2]) > 1e-9
+  ) {
+    const axis = cleanNum(
+      -coefficients[1] / (2 * coefficients[2]),
+      4
+    );
+
     symmetry = `x = ${axis}`;
   } else {
-    // Check even/odd around 0
-    const pts = [0.7, 1.4, 2.3];
-    const isEven = pts.every((p) => Math.abs(f(p) - f(-p)) < 1e-5);
-    const isOdd = pts.every((p) => Math.abs(f(p) + f(-p)) < 1e-5);
+    const points = [0.7, 1.4, 2.3];
+    const isEven = points.every(
+      (point) => Math.abs(f(point) - f(-point)) < 1e-5
+    );
+    const isOdd = points.every(
+      (point) => Math.abs(f(point) + f(-point)) < 1e-5
+    );
+
     if (isEven) symmetry = 'x = 0 (Even)';
     else if (isOdd) symmetry = 'Origin (Odd)';
   }
@@ -990,8 +1621,14 @@ export function analyzeGraphFunction(
     inflections: inflections.slice(0, 4),
     yIntercept,
     symmetry,
-    domainNote: validCount === samples - 1 ? 'ℝ (all sampled x)' : 'Restricted (asymptotes/discontinuities)',
-    rangeEstimate: Number.isFinite(minVal) && Number.isFinite(maxVal) ? [cleanNum(minVal, 3), cleanNum(maxVal, 3)] : null,
+    domainNote:
+      validCount >= samples * 0.98
+        ? 'ℝ (all sampled x)'
+        : 'Restricted (possible asymptotes/discontinuities)',
+    rangeEstimate:
+      Number.isFinite(minValue) && Number.isFinite(maxValue)
+        ? [cleanNum(minValue, 3), cleanNum(maxValue, 3)]
+        : null,
   };
 }
 
@@ -1003,11 +1640,30 @@ export function findCurveIntersections(
 ): Array<{ x: number; y: number }> {
   const fA = compileFunctionForGraph(exprA);
   const fB = compileFunctionForGraph(exprB);
+
   if (!fA || !fB) return [];
-  const diff = (x: number) => fA(x) - fB(x);
-  const xs = findRealRootsInRange(diff, xMin, xMax, 400);
-  return xs
-    .map((x) => ({ x: cleanNum(x, 4), y: cleanNum(fA(x), 4) }))
-    .filter((pt) => Number.isFinite(pt.y))
+
+  const difference = (x: number) => {
+    const a = fA(x);
+    const b = fB(x);
+
+    return Number.isFinite(a) && Number.isFinite(b)
+      ? a - b
+      : NaN;
+  };
+
+  const roots = findRealRootsInRange(
+    difference,
+    xMin,
+    xMax,
+    1000
+  );
+
+  return roots
+    .map((x) => ({
+      x: cleanNum(x, 4),
+      y: cleanNum(fA(x), 4),
+    }))
+    .filter((point) => Number.isFinite(point.y))
     .slice(0, 8);
 }
